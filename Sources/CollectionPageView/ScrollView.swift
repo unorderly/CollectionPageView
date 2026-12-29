@@ -2,7 +2,13 @@ import Combine
 import LogMacro
 import UIKit
 
-class ScrollPageView<Cell: UIView, Value: Hashable>:
+protocol PageCell: UIView {
+    var build: PageBuild { get }
+    /// The pager's `preparationKey` that the page was last visible or built with.
+    var preparationKey: AnyHashable? { get set }
+}
+
+class ScrollPageView<Cell: PageCell, Value: Hashable>:
     UIScrollView, UIScrollViewDelegate
     where Value: Comparable, Value: Strideable, Value.Stride == Int, Value: CustomStringConvertible {
     let publisher: CurrentValueSubject<Value, Never>
@@ -10,6 +16,7 @@ class ScrollPageView<Cell: UIView, Value: Hashable>:
     private var selected: Value {
         didSet {
             if oldValue != self.selected {
+                self.preparesBackwards = self.selected < oldValue
                 DispatchQueue.main.async {
                     self.publisher.send(self.selected)
                 }
@@ -19,7 +26,162 @@ class ScrollPageView<Cell: UIView, Value: Hashable>:
 
     var configureCell: (Cell, Value) -> Void
 
+    /// Builds the pages next to the selected one while this returns `true` and the pager is idle, so that a swipe
+    /// doesn't start with building the page it reveals.
+    var canPrepareNeighbors: (() -> Bool)?
+    /// Pages that are out of view are built again when this changes, instead of catching up once a swipe reveals them.
+    var preparationKey: AnyHashable? {
+        didSet {
+            if self.preparationKey != oldValue {
+                self.scheduleBuild()
+            }
+        }
+    }
+
+    /// Built pages that aren't visible. They wait outside the view hierarchy, where they don't lay out.
+    private var preparedCells: [Value: Cell] = [:]
+    private var buildTimer: Timer?
+    private var preparesBackwards = false
+    /// Off after the kept pages had to go, until the next swipe or until the app comes back.
+    private var keepsNeighbors = true
+    /// Whether the attached page had its last step and only finishes its layout.
+    private var isSettling = false
+
+    private static var stepDelay: TimeInterval { 1 / 60 }
+    private static var idleDelay: TimeInterval { 0.3 }
+
+    private func isNeighbor(_ value: Value) -> Bool {
+        abs(self.selected.distance(to: value)) <= 1
+    }
+
+    private var attachedPreparedCell: Cell? {
+        self.preparedCells.values.first { $0.superview != nil }
+    }
+
+    private func scheduleBuild(after delay: TimeInterval? = nil) {
+        self.buildTimer?.invalidate()
+        guard self.window != nil else { return }
+        let timer = Timer(timeInterval: delay ?? Self.idleDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.buildNextStep() }
+        }
+        self.buildTimer = timer
+        // The default mode pauses while the user scrolls. An attached page that is out of view leaves then, so that it
+        // doesn't react to what happens to the selected one.
+        RunLoop.main.add(timer, forMode: self.attachedPreparedCell != nil ? .common : .default)
+    }
+
+    /// Takes one step at a time, so that touches are handled in between.
+    private func buildNextStep() {
+        let isIdle = self.bounds.width > 0 && !self.hasActiveScroll && self.nextValue == nil
+            && RunLoop.current.currentMode != .tracking
+            && (self.views[self.selected] as? Cell)?.build.isAnimating != true
+        let canPrepare = isIdle && self.canPrepareNeighbors?() == true
+
+        if let cell = self.attachedPreparedCell {
+            if canPrepare, cell.build.needsStep(isSelected: false) {
+                self.isSettling = false
+                cell.build.grantStep(isSelected: false)
+                self.scheduleBuild(after: Self.stepDelay)
+            } else if canPrepare, !self.isSettling {
+                self.isSettling = true
+                self.scheduleBuild()
+            } else {
+                cell.removeFromSuperview()
+                self.scheduleBuild()
+            }
+            return
+        }
+        guard isIdle else {
+            self.scheduleBuild()
+            return
+        }
+
+        if let cell = self.views[self.selected] as? Cell, !cell.build.isComplete {
+            if cell.build.needsStep(isSelected: true) {
+                cell.build.grantStep(isSelected: true)
+            } else {
+                cell.build.finish()
+            }
+            self.scheduleBuild(after: Self.stepDelay)
+            return
+        }
+        guard self.canPrepareNeighbors != nil, self.keepsNeighbors else { return }
+        guard canPrepare else {
+            self.scheduleBuild()
+            return
+        }
+
+        let neighbors = [self.preparesBackwards ? -1 : 1, self.preparesBackwards ? 1 : -1].map(self.selected.advanced(by:))
+        if let stale = self.preparedCells.first(where: {
+            !self.isNeighbor($0.key) || $0.value.preparationKey != self.preparationKey || $0.value.build.exceedsOffscreenNeeds
+        }) {
+            self.preparedCells[stale.key] = nil
+            self.scheduleBuild(after: Self.stepDelay)
+        } else if self.views.contains(where: { $0.value is Cell && !self.isViewVisible(for: $0.key) }) {
+            // Left behind by a swipe that returned to the selected page.
+            self.updateViews()
+        } else if let value = neighbors.first(where: { self.preparedCells[$0]?.build.needsStep(isSelected: false) ?? true }) {
+            let cell = self.makeCell(for: value)
+            self.preparedCells[value] = cell
+            // A kept page still has the frame it had when it was in view.
+            cell.frame = CGRect(origin: self.offset(for: value), size: self.bounds.size)
+            // Stays until it had all its steps.
+            self.isSettling = false
+            self.addSubview(cell)
+            self.scheduleBuild(after: Self.stepDelay)
+        }
+    }
+
+    private func makeCell(for value: Value) -> Cell {
+        if let prepared = self.preparedCells.removeValue(forKey: value) {
+            return prepared
+        }
+        let cell = Cell(frame: .zero)
+        cell.frame = CGRect(origin: self.offset(for: value), size: self.bounds.size)
+        cell.preparationKey = self.preparationKey
+        self.configure(cell, for: value)
+        return cell
+    }
+
+    private func configure(_ cell: Cell, for value: Value) {
+        self.configureCell(cell, value)
+        cell.build.onNeedsSteps = { [weak self] in
+            guard let self, self.buildTimer?.isValid != true else { return }
+            self.scheduleBuild()
+        }
+    }
+
+    private func makeVisibleCell(for value: Value) -> Cell {
+        let cell = self.makeCell(for: value)
+        cell.build.reveal()
+        return cell
+    }
+
+    /// Pages that are out of view only save time, so they're the first to go when memory is short.
+    @objc private func discardPreparedCells() {
+        self.removePreparedCells()
+        self.keepsNeighbors = false
+    }
+
+    private func removePreparedCells() {
+        self.preparedCells.values.forEach { $0.removeFromSuperview() }
+        self.preparedCells = [:]
+    }
+
+    @objc private func resumeBuilding() {
+        self.keepsNeighbors = true
+        self.scheduleBuild(after: 1)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        self.scheduleBuild(after: 1)
+    }
+
     func updateCells(_ update: (Cell, Value) -> Void) {
+        for (value, cell) in self.preparedCells {
+            update(cell, value)
+        }
         for (value, view) in self.views {
             if let cell = view as? Cell {
                 update(cell, value)
@@ -68,8 +230,12 @@ class ScrollPageView<Cell: UIView, Value: Hashable>:
             self.topEdgeEffect.isHidden = true
         }
         self.updatePages()
-        self.updateViews()
-        self.contentOffset = self.offset(for: self.selected)
+
+        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(self.discardPreparedCells), name: name, object: nil)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(self.resumeBuilding),
+                                               name: UIApplication.willEnterForegroundNotification, object: nil)
     }
 
     var animator: UIViewPropertyAnimator?
@@ -114,6 +280,9 @@ class ScrollPageView<Cell: UIView, Value: Hashable>:
     }
 
     func updateViews() {
+        // Its place can belong to another page now. It gets its remaining steps once the pager is idle again.
+        self.attachedPreparedCell?.removeFromSuperview()
+
         var (reusableCells, reusablePlaceholders) = self.views.filter { !self.pages.contains($0.key) }.values
             .compactMapSplit { $0 as? Cell }
 
@@ -129,21 +298,28 @@ class ScrollPageView<Cell: UIView, Value: Hashable>:
                         self.addSubview(new)
                     }
                     updated[value] = new
-                    reusableCells.append(cell)
+                    if self.canPrepareNeighbors != nil, self.isNeighbor(value) {
+                        cell.removeFromSuperview()
+                        cell.build.leaveView()
+                        cell.preparationKey = self.preparationKey
+                        self.preparedCells[value] = cell
+                    } else {
+                        reusableCells.append(cell)
+                    }
                 } else {
                     updated[value] = existing
                 }
             } else {
                 if self.isViewVisible(for: value) {
                     let new: Cell
-                    if let reused = reusableCells.popLast() {
+                    if self.preparedCells[value] == nil, let reused = reusableCells.popLast() {
                         new = reused
+                        self.configure(new, for: value)
+                        new.build.reveal()
                     } else {
-                        new = Cell(frame: .zero)
+                        new = self.makeVisibleCell(for: value)
                         self.addSubview(new)
                     }
-
-                    self.configureCell(new, value)
                     updated[value] = new
                 } else {
                     let new: UIView
@@ -167,6 +343,8 @@ class ScrollPageView<Cell: UIView, Value: Hashable>:
         }
 
         self.views = updated
+        self.keepsNeighbors = true
+        self.scheduleBuild()
 
         self.forceRelayout = true
         self.setNeedsLayout()
@@ -213,6 +391,17 @@ class ScrollPageView<Cell: UIView, Value: Hashable>:
         var contentOffset: CGFloat = self.contentOffset.x
         if self.oldSize != self.bounds.size || self.forceRelayout {
             self.forceRelayout = false
+            if self.views.isEmpty, self.bounds.width > 0 {
+                // Pages build once they have a size, instead of a first time for an empty one.
+                self.centerPage = self.selected
+                self.updatePages()
+                self.contentOffset = self.offset(for: self.selected)
+                self.updateViews()
+            }
+            if self.oldSize != self.bounds.size {
+                self.removePreparedCells()
+                self.scheduleBuild()
+            }
             var oldOffset = self.contentOffset.x
 
             // UIScrollView rounds the contentOffset sometimes, which can lead to `isViewVisible` reporting wrong views because of rounding errors when the view is resizing.
@@ -255,9 +444,8 @@ class ScrollPageView<Cell: UIView, Value: Hashable>:
     func checkVisible() {
         for value in self.pages {
             if self.isViewVisible(for: value), let oldView = self.views[value], !(oldView is Cell) {
-                let cell = Cell(frame: .zero)
+                let cell = self.makeVisibleCell(for: value)
                 cell.frame = oldView.frame
-                self.configureCell(cell, value)
                 oldView.removeFromSuperview()
                 self.addSubview(cell)
                 self.views[value] = cell
