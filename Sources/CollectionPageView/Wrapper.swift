@@ -177,6 +177,7 @@ final class UIHostingView<Content: View>: UIView, PageCell {
     override func layoutSubviews() {
         super.layoutSubviews()
 
+        self.build.pageHeight = self.bounds.height
         if let hostingView = self.hosting?.view {
             hostingView.frame = self.bounds
         }

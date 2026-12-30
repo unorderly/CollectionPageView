@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 
 /// Lets a page build in steps, so that it never blocks the app for long. A page that comes into view starts with what
@@ -24,10 +25,11 @@ public final class PageBuild {
     }
 
     /// The height the page is built for.
-    @ObservationIgnored public let pageHeight: CGFloat
+    @ObservationIgnored public internal(set) var pageHeight: CGFloat {
+        didSet { self.parts.forEach { $0.build.pageHeight = self.pageHeight } }
+    }
 
-    /// Whether the page animates, which building anything would disturb.
-    @ObservationIgnored public var isAnimating = false
+    @ObservationIgnored private var animationEnd: CFTimeInterval = 0
     /// Called when a page that was complete needs more steps.
     @ObservationIgnored var onNeedsSteps: (() -> Void)?
 
@@ -86,6 +88,15 @@ public final class PageBuild {
         if self.needsStep(isSelected: true) {
             self.onNeedsSteps?()
         }
+    }
+
+    /// Holds back the steps while the page animates, which building anything would disturb.
+    public func animates(for duration: TimeInterval) {
+        self.animationEnd = CACurrentMediaTime() + duration
+    }
+
+    var isAnimating: Bool {
+        CACurrentMediaTime() < self.animationEnd
     }
 
     /// Builds everything that is left at once.
